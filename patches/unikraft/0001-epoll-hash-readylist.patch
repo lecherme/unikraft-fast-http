@@ -1,0 +1,306 @@
+diff --git a/lib/posix-poll/epoll.c b/lib/posix-poll/epoll.c
+index e1a2a9f..f06e2bb 100644
+--- a/lib/posix-poll/epoll.c
++++ b/lib/posix-poll/epoll.c
+@@ -11,6 +11,8 @@
+ #include <errno.h>
+ 
+ #include <uk/atomic.h>
++#include <uk/list.h>
++#include <uk/plat/spinlock.h>
+ #include <uk/assert.h>
+ #include <uk/essentials.h>
+ #include <uk/file/nops.h>
+@@ -49,6 +51,11 @@ struct epoll_legacy {
+ 
+ struct epoll_entry {
+ 	struct epoll_entry *next;
++	/* fasthttp: 指向“指向本条目的链接”（O(1) 删除）、fd 哈希链、就绪队列 */
++	struct epoll_entry **pprev;
++	struct epoll_entry *hnext;
++	struct uk_list_head rlink;
++	int rqueued;
+ 	const struct uk_file *epf;
+ #if CONFIG_LIBVFSCORE
+ 	int legacy;
+@@ -81,8 +88,70 @@ struct epoll_alloc {
+ 	uk_file_refcnt frefcnt;
+ 	struct uk_file_state fstate;
+ 	struct epoll_entry *list;
++	/* fasthttp: 链表尾链接、就绪队列、按 fd 的哈希表 */
++	struct epoll_entry **tail;
++	struct uk_list_head ready;
++	struct epoll_entry **hash;
+ };
+ 
++/* fasthttp: epoll_ctl 查找由遍历链表改为按 fd 哈希；epoll_wait 由扫描全部条目改为只处理就绪队列 */
++#define EPOLL_HASH_SIZE (1u << 16)
++#define epoll_hidx(fd) ((unsigned int)(fd) & (EPOLL_HASH_SIZE - 1))
++#define EP_AL(epf) __containerof(epf, struct epoll_alloc, f)
++
++static void epoll_ready_add(struct epoll_entry *ent)
++{
++	struct epoll_alloc *al = EP_AL(ent->epf);
++	unsigned long irqf = uk_lcpu_save_irqf();
++
++	if (!ent->rqueued) {
++		ent->rqueued = 1;
++		uk_list_add_tail(&ent->rlink, &al->ready);
++	}
++	uk_lcpu_restore_irqf(irqf);
++}
++
++static void epoll_ready_del(struct epoll_entry *ent)
++{
++	unsigned long irqf = uk_lcpu_save_irqf();
++
++	if (ent->rqueued) {
++		uk_list_del(&ent->rlink);
++		ent->rqueued = 0;
++	}
++	uk_lcpu_restore_irqf(irqf);
++}
++
++/* 新条目已写入 *tail（即 al->tail）之后调用 */
++static void epoll_link(struct epoll_alloc *al, struct epoll_entry *ent,
++		       struct epoll_entry **tail)
++{
++	unsigned int h = epoll_hidx(ent->fd);
++
++	ent->pprev = tail;
++	al->tail = &ent->next;
++	ent->hnext = al->hash[h];
++	al->hash[h] = ent;
++}
++
++/* 已执行 *ent->pprev = ent->next 之后调用 */
++static void epoll_unlink(struct epoll_alloc *al, struct epoll_entry *ent)
++{
++	struct epoll_entry **hp;
++
++	if (ent->next)
++		ent->next->pprev = ent->pprev;
++	else
++		al->tail = ent->pprev;
++	for (hp = &al->hash[epoll_hidx(ent->fd)]; *hp; hp = &(*hp)->hnext) {
++		if (*hp == ent) {
++			*hp = ent->hnext;
++			break;
++		}
++	}
++	epoll_ready_del(ent);
++}
++
+ union epoll_shim_file {
+ 	const struct uk_file *file;
+ 	struct vfscore_file *vfile;
+@@ -115,6 +184,7 @@ static void epoll_event_callback(uk_pollevent set,
+ 		struct uk_pollq *upq = (struct uk_pollq *)tick->arg;
+ 
+ 		(void)uk_or(&ent->revents, set);
++		epoll_ready_add(ent);
+ 		uk_pollq_set_n(upq, UKFD_POLLIN, IS_EDGEPOLL(ent));
+ 		if (IS_ONESHOT(ent))
+ 			tick->mask = 0;
+@@ -145,8 +215,10 @@ static int vfs_poll_register(struct vfscore_file *vfd, struct epoll_legacy *leg)
+ 
+ 	uk_list_add_tail(&leg->f_link, &vfd->f_ep);
+ 	(void)uk_and(&leg->revents, leg->mask);
+-	if (leg->revents)
++	if (leg->revents) {
++		epoll_ready_add(ent);
+ 		uk_file_event_set(ent->epf, UKFD_POLLIN);
++	}
+ 	return 0;
+ }
+ #endif /* CONFIG_LIBVFSCORE */
+@@ -172,6 +244,7 @@ static void epoll_release(const struct uk_file *epf, int what)
+ 	}
+ 	if (what & UK_FILE_RELEASE_OBJ) {
+ 		/* Free alloc */
++		uk_free(al->alloc, al->hash);
+ 		uk_free(al->alloc, al);
+ 	}
+ }
+@@ -182,6 +255,7 @@ static void epoll_entry_del(const struct uk_file *epf, struct epoll_entry **p)
+ 	struct epoll_entry *ent = *p;
+ 
+ 	*p = ent->next;
++	epoll_unlink(al, ent);
+ 	epoll_unregister_entry(ent);
+ 	uk_free(al->alloc, ent);
+ }
+@@ -196,11 +270,10 @@ static struct epoll_entry **epoll_find(const struct uk_file *epf, int fd,
+ 				       union epoll_shim_file sf)
+ #endif
+ {
+-	struct epoll_entry **p = (struct epoll_entry **)epf->node;
+-
+-	while (*p) {
+-		struct epoll_entry *ent = *p;
++	struct epoll_alloc *al = EP_AL(epf);
++	struct epoll_entry *ent;
+ 
++	for (ent = al->hash[epoll_hidx(fd)]; ent; ent = ent->hnext) {
+ 		if (ent->fd == fd)
+ #if CONFIG_LIBVFSCORE
+ 			if ((legacy == ent->legacy) &&
+@@ -209,10 +282,10 @@ static struct epoll_entry **epoll_find(const struct uk_file *epf, int fd,
+ #else /* !CONFIG_LIBVFSCORE */
+ 			if (ent->f == sf.file)
+ #endif /* !CONFIG_LIBVFSCORE */
+-				break;
+-		p = &(*p)->next;
++				return ent->pprev;
+ 	}
+-	return p;
++	/* 未找到：返回链表尾链接（值为 NULL），调用方据此追加 */
++	return al->tail;
+ }
+ 
+ static void epoll_autodel(void *arg)
+@@ -258,6 +331,7 @@ static void epoll_register(const struct uk_file *epf, struct epoll_entry *ent,
+ 	if (ev) {
+ 		/* Need atomic OR since we're registered for updates */
+ 		(void)uk_or(&ent->revents, ev);
++		epoll_ready_add(ent);
+ 		uk_pollq_set_n(&epf->state->pollq, UKFD_POLLIN, edge);
+ 	}
+ }
+@@ -277,6 +351,9 @@ static int epoll_add(const struct uk_file *epf, struct epoll_entry **tail,
+ 	uk_file_acquire_weak(f);
+ 	*ent = (struct epoll_entry){
+ 		.next = NULL,
++		.pprev = NULL,
++		.hnext = NULL,
++		.rqueued = 0,
+ 		.epf = epf,
+ #if CONFIG_LIBVFSCORE
+ 		.legacy = 0,
+@@ -296,6 +373,7 @@ static int epoll_add(const struct uk_file *epf, struct epoll_entry **tail,
+ 		}
+ 	};
+ 	*tail = ent;
++	epoll_link(al, ent, tail);
+ 	/* Poll, register & update if needed */
+ 	epoll_register(epf, ent, 1);
+ 	return 0;
+@@ -318,6 +396,10 @@ static int epoll_add_legacy(const struct uk_file *epf,
+ 
+ 	*ent = (struct epoll_entry){
+ 		.next = NULL,
++		.pprev = NULL,
++		.hnext = NULL,
++		.rqueued = 0,
++		.epf = epf,   /* fasthttp: 上游漏设，eventpoll_signal 会用到 */
+ 		.legacy = 1,
+ 		.fd = fd,
+ 		.vf = vf,
+@@ -333,6 +415,7 @@ static int epoll_add_legacy(const struct uk_file *epf,
+ 	/* Poll, register & update if needed */
+ 	r = vfs_poll_register(vf, &ent->legacy_cb);
+ 	if (unlikely(r)) {
++		epoll_ready_del(ent);
+ 		uk_free(al->alloc, ent);
+ 		if (r == -EINVAL)
+ 			return -EPERM;
+@@ -341,6 +424,7 @@ static int epoll_add_legacy(const struct uk_file *epf,
+ 	}
+ 
+ 	*tail = ent;
++	epoll_link(al, ent, tail);
+ 	return 0;
+ }
+ #endif /* CONFIG_LIBVFSCORE */
+@@ -383,6 +467,7 @@ void eventpoll_signal(struct eventpoll_cb *ecb, unsigned int revents)
+ 	revents &= leg->mask;
+ 	if (revents) {
+ 		(void)uk_or(&leg->revents, revents);
++		epoll_ready_add(ent);
+ 		uk_file_event_set(ent->epf, UKFD_POLLIN);
+ 	}
+ }
+@@ -425,6 +510,13 @@ struct uk_file *uk_epollfile_create(void)
+ 	/* Set fields */
+ 	al->alloc = a;
+ 	al->list = NULL;
++	al->tail = &al->list;
++	UK_INIT_LIST_HEAD(&al->ready);
++	al->hash = uk_calloc(a, EPOLL_HASH_SIZE, sizeof(*al->hash));
++	if (!al->hash) {
++		uk_free(a, al);
++		return NULL;
++	}
+ 	al->fstate = UK_FILE_STATE_INIT_VALUE(al->fstate);
+ 	al->frefcnt = UK_FILE_REFCNT_INIT_VALUE(al->frefcnt);
+ 	al->f = (struct uk_file){
+@@ -560,9 +652,13 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
+ {
+ 	struct epoll_entry **list;
+ 	__nsec deadline;
++	struct epoll_alloc *al;
++	struct uk_list_head todo;
++	unsigned long irqf;
+ 
+ 	if (unlikely(epf->vol != EPOLL_VOLID))
+ 		return -EINVAL;
++	al = EP_AL(epf);
+ 	if (unlikely(!events))
+ 		return -EFAULT;
+ 	if (unlikely(maxevents <= 0))
+@@ -573,6 +669,7 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
+ 	}
+ 
+ 	list = (struct epoll_entry **)epf->node;
++	(void)list;
+ 
+ 	if (timeout) {
+ 		__snsec tout = uk_time_spec_to_nsec(timeout);
+@@ -595,13 +692,24 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
+ 		uk_file_event_clear(epf, UKFD_POLLIN);
+ 		uk_file_rlock(epf);
+ 
+-		/* gather & output event list */
+-		for (struct epoll_entry *p = *list;
+-		     p && nout < maxevents;
+-		     p = p->next) {
++		/* gather & output event list
++		 * fasthttp: 只取就绪队列里的条目，不再遍历全部条目
++		 */
++		UK_INIT_LIST_HEAD(&todo);
++		irqf = uk_lcpu_save_irqf();
++		uk_list_splice_init(&al->ready, &todo);
++		uk_lcpu_restore_irqf(irqf);
++		while (!uk_list_empty(&todo) && nout < maxevents) {
++			struct epoll_entry *p = uk_list_first_entry(&todo,
++					struct epoll_entry, rlink);
+ 			unsigned int revents;
+ 			unsigned int *revp;
+ 
++			irqf = uk_lcpu_save_irqf();
++			uk_list_del(&p->rlink);
++			p->rqueued = 0;
++			uk_lcpu_restore_irqf(irqf);
++
+ #if CONFIG_LIBVFSCORE
+ 			if (p->legacy)
+ 				revp = &p->legacy_cb.revents;
+@@ -630,6 +738,7 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
+ 
+ 					lvlev = 1;
+ 					(void)uk_or(revp, revents);
++					epoll_ready_add(p);  /* 水平触发：下次 wait 再检查 */
+ 				}
+ 
+ 				events[nout].events = revents;
+@@ -637,6 +746,10 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
+ 				nout++;
+ 			}
+ 		}
++		/* 受 maxevents 限制没处理完的，放回就绪队列头部 */
++		irqf = uk_lcpu_save_irqf();
++		uk_list_splice_init(&todo, &al->ready);
++		uk_lcpu_restore_irqf(irqf);
+ 		uk_file_runlock(epf);
+ 
+ 		/* If lvlev or limited by maxevents, update pollin back in */

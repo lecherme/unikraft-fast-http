@@ -1,0 +1,4 @@
+$(eval $(call addlib_s,libigb,$(CONFIG_LIBIGB)))
+
+LIBIGB_SRCS-y += $(LIBIGB_BASE)/igb.c
+LIBIGB_CFLAGS-$(CONFIG_LIBIGB_POLL_ONLY) += -DIGB_POLL_ONLY

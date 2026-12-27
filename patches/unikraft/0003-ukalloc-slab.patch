@@ -1,0 +1,117 @@
+diff --git a/lib/ukalloc/alloc.c b/lib/ukalloc/alloc.c
+index b7bf88f..93b0689 100644
+--- a/lib/ukalloc/alloc.c
++++ b/lib/ukalloc/alloc.c
+@@ -121,10 +121,83 @@ static struct metadata_ifpages *uk_get_metadata(const void *ptr)
+ 	return (struct metadata_ifpages *) metadata;
+ }
+ 
++/* fasthttp: 小对象 slab。原 ifpages 每次 malloc 至少占一整页（再加 32 字节元数据），
++ * 网络栈每条连接的十几个小结构因此要占二三十 KB。这里对 ≤2032 字节的请求按级别从
++ * 整页切块：slab 页的页首放同格式元数据，num_pages = 0 作为标记、size = 对象大小，
++ * uk_get_metadata()（取页首）因此无需改动。slab 页不归还给页分配器。
++ */
++#define SLAB_NCLASS 7
++static const __sz slab_class_size[SLAB_NCLASS] = {
++	32, 64, 128, 256, 512, 1008, 2032   /* 均为 16 的倍数；1008×4、2032×2 恰好填满一页 */
++};
++static void *slab_free_list[SLAB_NCLASS];
++
++static int slab_class_of(__sz size)
++{
++	int i;
++
++	for (i = 0; i < SLAB_NCLASS; i++)
++		if (size <= slab_class_size[i])
++			return i;
++	return -1;
++}
++
++static void *slab_alloc(struct uk_alloc *a, int c)
++{
++	unsigned long irqf;
++	void *obj;
++
++	irqf = uk_lcpu_save_irqf();
++	obj = slab_free_list[c];
++	if (obj)
++		slab_free_list[c] = *(void **)obj;
++	uk_lcpu_restore_irqf(irqf);
++	if (obj)
++		return obj;
++
++	/* 该级别空了：取一页切块，第一块返回，其余挂到空闲链表 */
++	{
++		__uptr page = (__uptr)uk_palloc(a, 1);
++		struct metadata_ifpages *m = (struct metadata_ifpages *)page;
++		__sz osz = slab_class_size[c];
++		__uptr p, end;
++
++		if (!page)
++			return __NULL;
++		m->size = osz;
++		m->num_pages = 0;          /* slab 标记 */
++		m->base = (void *)page;
++		obj = (void *)(page + METADATA_IFPAGES_SIZE_POW2);
++		end = page + __PAGE_SIZE;
++		irqf = uk_lcpu_save_irqf();
++		for (p = (__uptr)obj + osz; p + osz <= end; p += osz) {
++			*(void **)p = slab_free_list[c];
++			slab_free_list[c] = (void *)p;
++		}
++		uk_lcpu_restore_irqf(irqf);
++		return obj;
++	}
++}
++
++static void slab_free(struct metadata_ifpages *m, void *ptr)
++{
++	int c = slab_class_of(m->size);
++	unsigned long irqf;
++
++	UK_ASSERT(c >= 0 && slab_class_size[c] == m->size);
++	irqf = uk_lcpu_save_irqf();
++	*(void **)ptr = slab_free_list[c];
++	slab_free_list[c] = ptr;
++	uk_lcpu_restore_irqf(irqf);
++}
++
+ static __sz uk_getmallocsize(const void *ptr)
+ {
+ 	struct metadata_ifpages *metadata = uk_get_metadata(ptr);
+ 
++	if (metadata->num_pages == 0)   /* fasthttp: slab 对象 */
++		return metadata->size;
++
+ 	return (__sz)metadata->base + (__sz)(metadata->num_pages) *
+ 	       __PAGE_SIZE - (__sz)ptr;
+ }
+@@ -156,6 +229,16 @@ void *uk_malloc_ifpages(struct uk_alloc *a, __sz size)
+ 	if (!size || realsize < size)
+ 		return __NULL;
+ 
++#ifndef CONFIG_HAVE_MEMTAG
++	/* fasthttp: 小对象走 slab */
++	{
++		int c = slab_class_of(size);
++
++		if (c >= 0)
++			return slab_alloc(a, c);
++	}
++#endif /* !CONFIG_HAVE_MEMTAG */
++
+ 	num_pages = size_to_num_pages(realsize);
+ 	intptr = (__uptr)uk_palloc(a, num_pages);
+ 
+@@ -196,7 +279,10 @@ void uk_free_ifpages(struct uk_alloc *a, void *ptr)
+ #endif /* CONFIG_HAVE_MEMTAG */
+ 
+ 	UK_ASSERT(metadata->base != __NULL);
+-	UK_ASSERT(metadata->num_pages != 0);
++	if (metadata->num_pages == 0) {   /* fasthttp: slab 对象 */
++		slab_free(metadata, ptr);
++		return;
++	}
+ 	uk_pfree(a, metadata->base, metadata->num_pages);
+ 
+ #ifdef CONFIG_HAVE_MEMTAG

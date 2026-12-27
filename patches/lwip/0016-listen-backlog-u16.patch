@@ -1,0 +1,113 @@
+diff --git a/src/api/api_lib.c b/src/api/api_lib.c
+--- a/src/api/api_lib.c
++++ b/src/api/api_lib.c
+@@ -431,7 +431,7 @@
+  *         don't return any error (yet?))
+  */
+ err_t
+-netconn_listen_with_backlog(struct netconn *conn, u8_t backlog)
++netconn_listen_with_backlog(struct netconn *conn, u16_t backlog)
+ {
+ #if LWIP_TCP
+   API_MSG_VAR_DECLARE(msg);
+diff --git a/src/api/api_msg.c b/src/api/api_msg.c
+--- a/src/api/api_msg.c
++++ b/src/api/api_msg.c
+@@ -1462,7 +1462,7 @@
+           /* connection is not closed, cannot listen */
+           err = ERR_VAL;
+         } else {
+-          u8_t backlog;
++          u16_t backlog;
+ #if TCP_LISTEN_BACKLOG
+           backlog = msg->msg.lb.backlog;
+ #else  /* TCP_LISTEN_BACKLOG */
+diff --git a/src/api/sockets.c b/src/api/sockets.c
+--- a/src/api/sockets.c
++++ b/src/api/sockets.c
+@@ -920,10 +920,12 @@
+     return -1;
+   }
+ 
+-  /* limit the "backlog" parameter to fit in an u8_t */
+-  backlog = LWIP_MIN(LWIP_MAX(backlog, 0), 0xff);
++  /* fasthttp: backlog 上限取 accept 邮箱的容量（原为 u8_t 的 0xff）。
++   * backlog 统计的是「握手中 + 已握手未 accept」的连接，不超过邮箱容量，邮箱就不会满；
++   * 否则邮箱满时 lwIP 会对刚完成握手的连接发 RST（tcp_in.c 的 TCP_EVENT_ACCEPT 失败分支）。 */
++  backlog = LWIP_MIN(LWIP_MAX(backlog, 0), DEFAULT_ACCEPTMBOX_SIZE);
+ 
+-  err = netconn_listen_with_backlog(sock->conn, (u8_t)backlog);
++  err = netconn_listen_with_backlog(sock->conn, (u16_t)backlog);
+ 
+   if (err != ERR_OK) {
+     LWIP_DEBUGF(SOCKETS_DEBUG, ("lwip_listen(%d) failed, err=%d\n", s, err));
+diff --git a/src/core/tcp.c b/src/core/tcp.c
+--- a/src/core/tcp.c
++++ b/src/core/tcp.c
+@@ -875,7 +875,7 @@
+  *             tpcb = tcp_listen_with_backlog(tpcb, backlog);
+  */
+ struct tcp_pcb *
+-tcp_listen_with_backlog(struct tcp_pcb *pcb, u8_t backlog)
++tcp_listen_with_backlog(struct tcp_pcb *pcb, u16_t backlog)
+ {
+   LWIP_ASSERT_CORE_LOCKED();
+   return tcp_listen_with_backlog_and_err(pcb, backlog, NULL);
+@@ -898,7 +898,7 @@
+  *             tpcb = tcp_listen_with_backlog_and_err(tpcb, backlog, &err);
+  */
+ struct tcp_pcb *
+-tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
++tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u16_t backlog, err_t *err)
+ {
+   struct tcp_pcb_listen *lpcb = NULL;
+   err_t res;
+diff --git a/src/include/lwip/api.h b/src/include/lwip/api.h
+--- a/src/include/lwip/api.h
++++ b/src/include/lwip/api.h
+@@ -327,7 +327,7 @@
+ err_t   netconn_bind_if(struct netconn *conn, u8_t if_idx);
+ err_t   netconn_connect(struct netconn *conn, const ip_addr_t *addr, u16_t port);
+ err_t   netconn_disconnect (struct netconn *conn);
+-err_t   netconn_listen_with_backlog(struct netconn *conn, u8_t backlog);
++err_t   netconn_listen_with_backlog(struct netconn *conn, u16_t backlog);
+ /** @ingroup netconn_tcp */
+ #define netconn_listen(conn) netconn_listen_with_backlog(conn, TCP_DEFAULT_LISTEN_BACKLOG)
+ err_t   netconn_accept(struct netconn *conn, struct netconn **new_conn);
+diff --git a/src/include/lwip/priv/api_msg.h b/src/include/lwip/priv/api_msg.h
+--- a/src/include/lwip/priv/api_msg.h
++++ b/src/include/lwip/priv/api_msg.h
+@@ -145,7 +145,7 @@
+ #endif /* LWIP_IGMP || (LWIP_IPV6 && LWIP_IPV6_MLD) */
+ #if TCP_LISTEN_BACKLOG
+     struct {
+-      u8_t backlog;
++      u16_t backlog;
+     } lb;
+ #endif /* TCP_LISTEN_BACKLOG */
+   } msg;
+diff --git a/src/include/lwip/tcp.h b/src/include/lwip/tcp.h
+--- a/src/include/lwip/tcp.h
++++ b/src/include/lwip/tcp.h
+@@ -232,8 +232,8 @@
+ #endif /* LWIP_CALLBACK_API */
+ 
+ #if TCP_LISTEN_BACKLOG
+-  u8_t backlog;
+-  u8_t accepts_pending;
++  u16_t backlog;          /* fasthttp: u8_t → u16_t，backlog 可以到 4096 */
++  u16_t accepts_pending;
+ #endif /* TCP_LISTEN_BACKLOG */
+ };
+ 
+@@ -464,8 +464,8 @@
+ err_t            tcp_connect (struct tcp_pcb *pcb, const ip_addr_t *ipaddr,
+                               u16_t port, tcp_connected_fn connected);
+ 
+-struct tcp_pcb * tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err);
+-struct tcp_pcb * tcp_listen_with_backlog(struct tcp_pcb *pcb, u8_t backlog);
++struct tcp_pcb * tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u16_t backlog, err_t *err);
++struct tcp_pcb * tcp_listen_with_backlog(struct tcp_pcb *pcb, u16_t backlog);
+ /** @ingroup tcp_raw */
+ #define          tcp_listen(pcb) tcp_listen_with_backlog(pcb, TCP_DEFAULT_LISTEN_BACKLOG)
+ 

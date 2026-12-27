@@ -1,0 +1,51 @@
+diff --git a/library/nginx/1.25/Kraftfile b/library/nginx/1.25/Kraftfile
+index c3bc95d..644f370 100644
+--- a/library/nginx/1.25/Kraftfile
++++ b/library/nginx/1.25/Kraftfile
+@@ -5 +5 @@
+-rootfs: ./Dockerfile
++rootfs: ./src/rootfs
+@@ -10,2 +10 @@
+-  source: https://github.com/unikraft/app-elfloader.git
+-  version: staging
++  source: ./src/app-elfloader
+@@ -14,2 +13 @@
+-  source: https://github.com/unikraft/unikraft.git
+-  version: staging
++  source: ./src/unikraft
+@@ -81 +79 @@
+-    CONFIG_LIBUKDEBUG_ENABLE_ASSERT: 'y'
++    CONFIG_LIBUKDEBUG_ENABLE_ASSERT: 'n'  # fasthttp 调优：关闭断言
+@@ -109,0 +108 @@
++    CONFIG_LIBPOSIX_FDTAB_MAXFDS: 131072  # fasthttp: 默认 1024
+@@ -119,2 +118 @@
+-    source: https://github.com/unikraft/lib-lwip.git
+-    version: staging
++    source: ./src/lib-lwip
+@@ -137 +135 @@
+-      CONFIG_LWIP_NUM_TCPCON: 64
++      CONFIG_LWIP_NUM_TCPCON: 131072  # fasthttp: 官方为 64
+@@ -141,2 +139 @@
+-    source: https://github.com/unikraft/lib-libelf.git
+-    version: staging
++    source: ./src/lib-libelf
+@@ -145 +141,0 @@
+-- fc/x86_64
+diff --git a/library/nginx/1.25/conf/nginx.conf b/library/nginx/1.25/conf/nginx.conf
+index 53ff09b..c0f4d74 100644
+--- a/library/nginx/1.25/conf/nginx.conf
++++ b/library/nginx/1.25/conf/nginx.conf
+@@ -4,0 +5 @@
++worker_rlimit_nofile 140000;
+@@ -7 +8 @@
+-  worker_connections  64;
++  worker_connections  131000;
+@@ -21,2 +22,2 @@
+-  keepalive_timeout     10s;
+-  keepalive_requests    10000;
++  keepalive_timeout     600s;
++  keepalive_requests    10000000;
+@@ -26 +27,2 @@
+-    listen              80;
++    listen              80 backlog=4096;
++    listen              81 backlog=4096;

@@ -1,0 +1,13 @@
+diff --git a/include/lwipopts.h b/include/lwipopts.h
+index d0da9e9..e1be134 100644
+--- a/include/lwipopts.h
++++ b/include/lwipopts.h
+@@ -72,7 +72,7 @@ void sys_free(void *ptr);
+ #define TCPIP_MBOX_SIZE CONFIG_LWIP_STACKTHREAD_MBOX_SIZE
+ #define DEFAULT_UDP_RECVMBOX_SIZE ((CONFIG_LWIP_UDP_RECVMBOX_FACTOR) * (TCPIP_MBOX_SIZE))
+ #define DEFAULT_TCP_RECVMBOX_SIZE ((CONFIG_LWIP_TCP_RECVMBOX_FACTOR) * (TCPIP_MBOX_SIZE))
+-#define DEFAULT_ACCEPTMBOX_SIZE (TCPIP_MBOX_SIZE)
++#define DEFAULT_ACCEPTMBOX_SIZE 4096 /* fasthttp: 原为 TCPIP_MBOX_SIZE(256)，与 nginx/Linux 的 backlog 4096 对齐 */
+ #endif /* CONFIG_LWIP_NOTHREADS */
+ 
+ /**

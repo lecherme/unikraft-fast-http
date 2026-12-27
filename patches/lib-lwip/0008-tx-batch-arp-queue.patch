@@ -1,0 +1,79 @@
+diff --git a/include/lwipopts.h b/include/lwipopts.h
+index 208ee3a..2e3edbe 100644
+--- a/include/lwipopts.h
++++ b/include/lwipopts.h
+@@ -84,7 +84,15 @@ void sys_free(void *ptr);
+ /* fasthttp: static, never-changing payload region: sent without copying, with
+  * checksum and segmentation offload (uknetdev.c, patch 0017) */
+ #define ZL_TSO_SEGS 2	/* 2 x MSS fits one page, vhost can then batch; 8 was slower */
++/* fasthttp: packets kept while an expired ARP entry is resolved again. With the
++ * default of 3 most connections waited for a >1 s retransmission after idling */
++#define ARP_QUEUE_LEN 256
+ extern unsigned char zl_tso;
++/* fasthttp: packets sent while a received packet is processed are announced to
++ * the device in batches (uknetdev.c, mailbox.c, patch 0018) */
++#define ZL_TX_BATCH 32
++extern unsigned char zl_tx_more;
++void zl_tx_flush(void);
+ extern const char *zl_rom_lo, *zl_rom_hi;
+ #define zl_is_rom(p, n) ((const char *)(p) >= zl_rom_lo && (const char *)(p) + (n) <= zl_rom_hi)
+ #endif /* CONFIG_LWIP_NOTHREADS */
+diff --git a/mailbox.c b/mailbox.c
+index 1467fbc..3de2f4a 100644
+--- a/mailbox.c
++++ b/mailbox.c
+@@ -132,6 +132,11 @@ u32_t sys_arch_mbox_fetch(sys_mbox_t *mbox, void **msg, u32_t timeout)
+ 
+ 	UK_ASSERT(sys_mbox_valid(mbox));
+ 
++	/* fasthttp: announce batched packets before this thread may sleep */
++	if (uk_mbox_recv_try(mbox->mbox, msg) >= 0)
++		return 0;
++	zl_tx_flush();
++
+ 	if (timeout == 0) {
+ 		nsret = ukplat_monotonic_clock();
+ 		uk_mbox_recv(mbox->mbox, msg);
+diff --git a/uknetdev.c b/uknetdev.c
+index c9bf9cc..9d6875b 100644
+--- a/uknetdev.c
++++ b/uknetdev.c
+@@ -180,6 +180,20 @@ static void zl_offload(struct uk_netbuf *nb, uint32_t tot, uint32_t mtu)
+ 	}
+ }
+ 
++unsigned char zl_tx_more;
++static unsigned int zl_tx_pend;
++
++void zl_tx_flush(void)
++{
++	struct uk_netdev *dev;
++
++	if (!zl_tx_pend)
++		return;
++	zl_tx_pend = 0;
++	dev = netif_to_uknetdev(netif_default);
++	dev->ops->txq_kick(dev, dev->_tx_queue[0]);
++}
++
+ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
+ {
+ 	struct uk_netdev *dev;
+@@ -236,11 +250,17 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
+ 	}
+ 	if (zl_csum)
+ 		zl_offload(nb, p->tot_len, nf->mtu);
++	if (zl_tx_more && nf == netif_default && dev->ops->txq_kick) {
++		nb->flags |= UK_NETBUF_F_XMIT_MORE;
++		zl_tx_pend++;
++	}
+ 
+ 	/* Transmit packet */
+ 	do {
+ 		ret = uk_netdev_tx_one(dev, 0, nb);
+ 	} while (uk_netdev_status_notready(ret));
++	if (zl_tx_pend >= ZL_TX_BATCH)
++		zl_tx_flush();
+ 	if (zc)
+ 		nb->next = NULL;
+ 	if (unlikely(ret < 0)) {

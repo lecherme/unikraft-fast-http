@@ -1,0 +1,11 @@
+config LIBIGB
+	bool "Intel igb (82576 / I210 / I211) network driver (fasthttp)"
+	depends on LIBUKNETDEV && LIBUKBUS_PCI && LIBUKVMEM && ARCH_X86_64
+	select LIBUKINTCTLR
+	help
+		Minimal single-queue driver for Intel igb-family NICs.
+
+config LIBIGB_POLL_ONLY
+	bool "Debug: no RX interrupts, let the network stack poll"
+	depends on LIBIGB
+	default n

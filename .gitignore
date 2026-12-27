@@ -1,0 +1,8 @@
+# 下载的源码、编译产物、数据和测试输出都不进仓库
+build/src/
+build/work/
+build/out/
+build/kraft.tar.gz
+bench/out/
+data*/
+__pycache__/

@@ -1,0 +1,162 @@
+diff --git a/include/lwipopts.h b/include/lwipopts.h
+index ce6852e..208ee3a 100644
+--- a/include/lwipopts.h
++++ b/include/lwipopts.h
+@@ -80,6 +80,13 @@ void sys_free(void *ptr);
+  * 由客户端重传（和 Linux 默认的 tcp_abort_on_overflow=0 一样）。
+  * 不开时每个 SYN 都会被接受，accept 邮箱满后 lwIP 对刚完成握手的连接发 RST，大量并发同时建连时会引发重连风暴。 */
+ #define TCP_LISTEN_BACKLOG 1
++
++/* fasthttp: static, never-changing payload region: sent without copying, with
++ * checksum and segmentation offload (uknetdev.c, patch 0017) */
++#define ZL_TSO_SEGS 2	/* 2 x MSS fits one page, vhost can then batch; 8 was slower */
++extern unsigned char zl_tso;
++extern const char *zl_rom_lo, *zl_rom_hi;
++#define zl_is_rom(p, n) ((const char *)(p) >= zl_rom_lo && (const char *)(p) + (n) <= zl_rom_hi)
+ #endif /* CONFIG_LWIP_NOTHREADS */
+ 
+ /**
+diff --git a/uknetdev.c b/uknetdev.c
+index 64d9c7b..c9bf9cc 100644
+--- a/uknetdev.c
++++ b/uknetdev.c
+@@ -142,14 +142,54 @@ unsigned int uknetdev_rx_backlog(void)
+ 	return uk_netdev_rxq_pending(netif_to_uknetdev(netif_default), 0);
+ }
+ 
++/* fasthttp: static payload region, see lwipopts.h */
++unsigned char zl_tso;
++static unsigned char zl_csum;
++const char *zl_rom_lo, *zl_rom_hi;
++#define ZL_MAX_ROM 8	/* driver sg list has 17 entries, payload may cross pages */
++#define ZL_HDR_MAX 128
++
++/* Ask the device to finish the TCP checksum and, if the packet is larger than
++ * the MTU, to segment it. tot = whole frame, nb holds at least the headers */
++static void zl_offload(struct uk_netbuf *nb, uint32_t tot, uint32_t mtu)
++{
++	uint8_t *e = nb->data, *ip = e + 14, *tcp;
++	uint32_t ihl, thl, sum, l;
++	int i;
++
++	if (nb->len < 54 || e[12] != 8 || e[13] != 0 || ip[9] != 6)
++		return;
++	ihl = (ip[0] & 15) * 4;
++	tcp = ip + ihl;
++	thl = (tcp[12] >> 4) * 4;
++	l = ((uint32_t)ip[2] << 8 | ip[3]) - ihl;	/* not tot: short frames may be padded */
++	sum = 6 + l;
++	for (i = 12; i < 20; i += 2)
++		sum += (uint32_t)ip[i] << 8 | ip[i + 1];
++	while (sum >> 16)
++		sum = (sum & 0xffff) + (sum >> 16);
++	tcp[16] = sum >> 8;
++	tcp[17] = sum;
++	nb->flags |= UK_NETBUF_F_PARTIAL_CSUM;
++	nb->csum_start = 14 + ihl;
++	nb->csum_offset = 16;
++	if (tot > mtu + 14) {
++		nb->flags |= UK_NETBUF_F_GSO_TCPV4;
++		nb->header_len = 14 + ihl + thl;
++		nb->gso_size = mtu - ihl - thl;
++	}
++}
++
+ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
+ {
+ 	struct uk_netdev *dev;
+ 	struct lwip_netdev_data *lwip_data;
+ 	struct pbuf *q;
+ 	struct uk_netbuf *nb;
++	struct uk_netbuf rom[ZL_MAX_ROM];
++	size_t len;
+ 	char *wpos;
+-	int ret;
++	int ret, n, zc;
+ 
+ 	UK_ASSERT(nf);
+ 	dev = netif_to_uknetdev(nf);
+@@ -157,39 +197,52 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
+ 	lwip_data = (struct lwip_netdev_data *) dev->scratch_pad;
+ 	UK_ASSERT(lwip_data);
+ 
++	/* fasthttp: payload in the static region is handed to the device in place;
++	 * everything else is copied as before */
++	n = 0;
++	for (q = p->next; q != NULL && n < ZL_MAX_ROM; q = q->next, n++)
++		if (!zl_is_rom(q->payload, q->len))
++			break;
++	zc = p->next && !q && p->len <= ZL_HDR_MAX;
++	len = zc ? p->len : p->tot_len;
+ 	nb = uk_netbuf_alloc_buf(lwip_data->pkt_a,
+-				 UKNETDEV_BUFLEN,
++				 zc ? ZL_HDR_MAX + 128 :
++				 LWIP_MAX(UKNETDEV_BUFLEN, (size_t)len + 256),
+ 				 lwip_data->dev_info.ioalign,
+ 				 lwip_data->dev_info.nb_encap_tx,
+ 				 0, NULL);
+ 	if (!nb)
+ 		return ERR_MEM;
+ 
+-	if (unlikely(p->tot_len > uk_netbuf_tailroom(nb))) {
+-		LWIP_DEBUGF(NETIF_DEBUG,
+-			    ("%s: %c%c%u: Cannot send %"PRIu16" bytes, too big (> %"__PRIsz")\n",
+-			     __func__, nf->name[0], nf->name[1], nf->num,
+-			     p->tot_len, uk_netbuf_tailroom(nb)));
++	if (unlikely(len > uk_netbuf_tailroom(nb))) {
+ 		uk_netbuf_free_single(nb);
+ 		return ERR_MEM;
+ 	}
+ 
+-	/*
+-	 * Copy pbuf to netbuf
+-	 * NOTE: Unfortunately, lwIP seems not to support zero-copy transmit,
+-	 *       yet. As long as we do not have this, we have to copy.
+-	 */
+ 	wpos = nb->data;
+-	for (q = p; q != NULL; q = q->next) {
++	for (q = p; q != NULL; q = zc ? NULL : q->next) {
+ 		memcpy(wpos, q->payload, q->len);
+ 		wpos += q->len;
+ 	}
+-	nb->len = p->tot_len;
++	nb->len = len;
++	if (zc) {
++		/* Only read while enqueuing, so they can live on the stack */
++		for (n = 0, q = p->next; q != NULL; q = q->next, n++) {
++			uk_netbuf_init_indir(&rom[n], q->payload, q->len, 0,
++					     NULL, NULL);
++			rom[n].len = q->len;
++			uk_netbuf_connect(n ? &rom[n - 1] : nb, &rom[n]);
++		}
++	}
++	if (zl_csum)
++		zl_offload(nb, p->tot_len, nf->mtu);
+ 
+ 	/* Transmit packet */
+ 	do {
+ 		ret = uk_netdev_tx_one(dev, 0, nb);
+ 	} while (uk_netdev_status_notready(ret));
++	if (zc)
++		nb->next = NULL;
+ 	if (unlikely(ret < 0)) {
+ 		LWIP_DEBUGF(NETIF_DEBUG,
+ 			    ("%s: %c%c%u: Failed to send %"PRIu16" bytes\n",
+@@ -630,9 +683,16 @@ err_t uknetdev_init(struct netif *nf)
+ 	 *       best we can do is not to check any checksums on incoming
+ 	 *       traffic and assume everything is fine.
+ 	 */
++	/* fasthttp: TCP checksum and segmentation offload when the device has it */
++	{
++		struct lwip_netdev_data *ld = (void *)dev->scratch_pad;
++
++		zl_csum = !!(ld->dev_info.features & UK_NETDEV_F_PARTIAL_CSUM);
++		zl_tso = zl_csum && (ld->dev_info.features & UK_NETDEV_F_TSO4);
++	}
+ 	NETIF_SET_CHECKSUM_CTRL(nf, (NETIF_CHECKSUM_GEN_IP
+ 				     | NETIF_CHECKSUM_GEN_UDP
+-				     | NETIF_CHECKSUM_GEN_TCP
++				     | (zl_csum ? 0 : NETIF_CHECKSUM_GEN_TCP)
+ 				     | NETIF_CHECKSUM_GEN_ICMP
+ 				     | NETIF_CHECKSUM_GEN_ICMP6));
+ 	LWIP_DEBUGF(NETIF_DEBUG,

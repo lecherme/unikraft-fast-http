@@ -1,0 +1,23 @@
+#!/bin/busybox sh
+# Linux 虚拟机的 1 号进程：配好网络和数据，启动内核参数 fh= 指定的程序。每个 vCPU 一个工作进程，各绑一个 vCPU
+b=/bin/busybox
+$b mount -t proc proc /proc; $b mount -t sysfs sys /sys; $b mount -t devtmpfs dev /dev
+$b mkdir -p /dev/shm; $b mount -t tmpfs -o size=2g tmpfs /dev/shm; $b mount -t ext4 -o ro /dev/vda /drug
+$b ip link set lo up; $b ip addr add 198.18.1.2/24 dev eth0; $b ip link set eth0 up
+ulimit -n 1000000
+# fh_napi=次数:纳秒：忙的时候推迟网卡中断，继续轮询收包，减少虚拟机退出
+napi=$($b sed -n 's/.*fh_napi=\([^ ]*\).*/\1/p' /proc/cmdline)
+[ -z "$napi" ] || { echo ${napi%:*} > /sys/class/net/eth0/napi_defer_hard_irqs; echo ${napi#*:} > /sys/class/net/eth0/gro_flush_timeout; }
+n=$($b nproc); fh=$($b sed 's/.* fh=\([^ ]*\).*/\1/' /proc/cmdline)
+echo "INFO $($b uname -r) vCPU=$n 收包队列=$($b ls -d /sys/class/net/eth0/queues/rx-* | $b wc -l) 大页=$($b cat /sys/kernel/mm/transparent_hugepage/enabled)"
+$b grep -HE 'Mitigation|Vulnerable' /sys/devices/system/cpu/vulnerabilities/* | $b sed 's|.*/|INFO |'
+echo READY
+case $fh in
+  iouring) exec /drug/uringdrug /drug/drug.bin 82 $($b seq 0 $((n - 1))) ;;
+  nginx) $b cp /drug/nginx-map.conf /etc/nginx/drug.conf ;;
+  nginx-file|nginx-sendfile) $b mkdir /dev/shm/www; $b tar -C /dev/shm/www -xf /drug/www.tar
+    $b sed "s/SENDFILE/$([ $fh = nginx-sendfile ] && echo on || echo off)/" /drug/nginx-file.conf > /etc/nginx/drug.conf ;;
+esac
+[ $n = 1 ] && w="1; worker_cpu_affinity 1" || w="2; worker_cpu_affinity 01 10"
+$b sed -i "s/^worker_processes 2; worker_cpu_affinity 10000 100000/worker_processes $w/" /etc/nginx/drug.conf
+exec /usr/bin/nginx -c /etc/nginx/drug.conf

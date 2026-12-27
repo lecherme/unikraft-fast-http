@@ -1,0 +1,15 @@
+diff --git a/include/lwipopts.h b/include/lwipopts.h
+index 3494545..ce6852e 100644
+--- a/include/lwipopts.h
++++ b/include/lwipopts.h
+@@ -76,6 +76,10 @@ void sys_free(void *ptr);
+  * 邮箱满时 lwIP 用 refused_data 反压，不丢数据。 */
+ #define DEFAULT_TCP_RECVMBOX_SIZE 64
+ #define DEFAULT_ACCEPTMBOX_SIZE 4096 /* fasthttp: 原为 TCPIP_MBOX_SIZE(256)，与 nginx/Linux 的 backlog 4096 对齐 */
++/* fasthttp: 打开 listen backlog。「握手中 + 已握手未 accept」的连接达到 backlog 后，新来的 SYN 直接丢弃，
++ * 由客户端重传（和 Linux 默认的 tcp_abort_on_overflow=0 一样）。
++ * 不开时每个 SYN 都会被接受，accept 邮箱满后 lwIP 对刚完成握手的连接发 RST，大量并发同时建连时会引发重连风暴。 */
++#define TCP_LISTEN_BACKLOG 1
+ #endif /* CONFIG_LWIP_NOTHREADS */
+ 
+ /**

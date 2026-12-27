@@ -1,0 +1,32 @@
+diff --git a/Makefile.uk b/Makefile.uk
+index 549371e..c44ae18 100644
+--- a/Makefile.uk
++++ b/Makefile.uk
+@@ -93,6 +93,7 @@ LIBLWIP_SRCS-$(CONFIG_LWIP_THREADS) += $(LIBLWIP_BASE)/semaphore.c|unikraft
+ LIBLWIP_SRCS-$(CONFIG_LWIP_THREADS) += $(LIBLWIP_BASE)/mailbox.c|unikraft
+ LIBLWIP_SRCS-$(CONFIG_LWIP_THREADS) += $(LIBLWIP_BASE)/threads.c|unikraft
+ LIBLWIP_SRCS-y += $(LIBLWIP_BASE)/init.c|unikraft
++LIBLWIP_SRCS-y += $(LIBLWIP_BASE)/drughttp.c|unikraft
+ LIBLWIP_SRCS-y += $(LIBLWIP_BASE)/time.c|unikraft
+ LIBLWIP_SRCS-$(CONFIG_LWIP_SOCKET) += $(LIBLWIP_BASE)/sockets.c|unikraft
+ LIBLWIP_SOCKETS_FLAGS-$(call gcc_version_ge,8,0) += -Wno-cast-function-type
+diff --git a/init.c b/init.c
+index 2e7daac..118517f 100644
+--- a/init.c
++++ b/init.c
+@@ -31,6 +31,7 @@
+  * POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#include "rawhttp.h"
+ #include <uk/config.h>
+ #include <string.h>
+ #include "lwip/opt.h"
+@@ -186,6 +187,7 @@ static int liblwip_init(struct uk_init_ctx *ictx __unused)
+ 
+ 	/* Wait until stack is booted */
+ 	uk_semaphore_down(&_lwip_init_sem);
++	tcpip_callback(rawhttp_start, NULL); /* fasthttp */
+ #endif /* CONFIG_LWIP_NOTHREADS */
+ 
+ #if LWIP_NETIF_EXT_STATUS_CALLBACK && CONFIG_LWIP_NETIF_STATUS_PRINT

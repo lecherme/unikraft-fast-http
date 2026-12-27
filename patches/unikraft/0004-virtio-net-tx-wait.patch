@@ -1,0 +1,52 @@
+diff --git a/drivers/virtio/net/virtio_net.c b/drivers/virtio/net/virtio_net.c
+index fd9d9b7..4dc6cd4 100644
+--- a/drivers/virtio/net/virtio_net.c
++++ b/drivers/virtio/net/virtio_net.c
+@@ -38,6 +38,8 @@
+ #include <uk/netdev.h>
+ #include <uk/netdev_core.h>
+ #include <uk/netdev_driver.h>
++#include <uk/lcpu.h>
++#include <uk/plat/time.h>
+ #include <virtio/virtio_bus.h>
+ #include <virtio/virtqueue.h>
+ #include <virtio/virtio_net.h>
+@@ -380,6 +382,29 @@ out:
+ 	return status;
+ }
+ 
++/*
++ * fasthttp: the TX ring is full. Instead of letting the caller re-run the
++ * whole xmit path in a tight loop (lwIP retries while notready), enable the
++ * TX queue interrupt and halt until the host consumes buffers. On KVM the
++ * halt hands the physical CPU back to the host, so the device backend can
++ * drain the ring. The deadline is only a safety net.
++ */
++#define VTNET_TX_WAIT_NSEC 1000000UL
++static void virtio_netdev_xmit_wait(struct uk_netdev_tx_queue *txq)
++{
++	unsigned long flags;
++
++	flags = uk_lcpu_save_irqf();
++	while (virtqueue_is_full(txq->vq)) {
++		if (virtqueue_intr_enable(txq->vq) == 0)
++			uk_lcpu_halt_irq_until(ukplat_monotonic_clock() +
++					       VTNET_TX_WAIT_NSEC);
++		virtqueue_intr_disable(txq->vq);
++		virtio_netdev_xmit_free(txq);
++	}
++	uk_lcpu_restore_irqf(flags);
++}
++
+ static int virtio_netdev_xmit(struct uk_netdev *dev,
+ 			      struct uk_netdev_tx_queue *queue,
+ 			      struct uk_netbuf *pkt)
+@@ -403,6 +428,8 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
+ 	 * multiple context through which we free the tx descriptors.
+ 	 */
+ 	virtio_netdev_xmit_free(queue);
++	if (unlikely(virtqueue_is_full(queue->vq)))
++		virtio_netdev_xmit_wait(queue);
+ 
+ 	buf_start = pkt->data;
+ 	buf_len = pkt->len;

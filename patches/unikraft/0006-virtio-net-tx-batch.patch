@@ -1,0 +1,98 @@
+diff --git a/drivers/virtio/net/virtio_net.c b/drivers/virtio/net/virtio_net.c
+index 02177a0..d413d48 100644
+--- a/drivers/virtio/net/virtio_net.c
++++ b/drivers/virtio/net/virtio_net.c
+@@ -428,8 +428,11 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
+ 	 * multiple context through which we free the tx descriptors.
+ 	 */
+ 	virtio_netdev_xmit_free(queue);
+-	if (unlikely(virtqueue_is_full(queue->vq)))
++	if (unlikely(virtqueue_is_full(queue->vq))) {
++		/* fasthttp: earlier packets may not have been announced yet */
++		virtqueue_host_notify(queue->vq);
+ 		virtio_netdev_xmit_wait(queue);
++	}
+ 
+ 	buf_start = pkt->data;
+ 	buf_len = pkt->len;
+@@ -522,7 +525,8 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
+ 		/**
+ 		 * Notify the host the new buffer.
+ 		 */
+-		virtqueue_host_notify(queue->vq);
++		if (!(pkt->flags & UK_NETBUF_F_XMIT_MORE))
++			virtqueue_host_notify(queue->vq);
+ 		/**
+ 		 * When there is further space available in the ring
+ 		 * return UK_NETDEV_STATUS_MORE.
+@@ -530,6 +534,8 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
+ 		status |= likely(rc > 0) ? UK_NETDEV_STATUS_MORE : 0x0;
+ 	} else if (rc == -ENOSPC) {
+ 		uk_pr_debug("No more descriptor available\n");
++		/* fasthttp: the caller retries, make sure the ring drains */
++		virtqueue_host_notify(queue->vq);
+ 		/**
+ 		 * Remove header before exiting because we could not send
+ 		 */
+@@ -1324,6 +1330,12 @@ static unsigned int virtio_net_rxq_pending(struct uk_netdev *n __unused,
+ 	return virtqueue_used_pending(queue->vq);
+ }
+ 
++static void virtio_net_txq_kick(struct uk_netdev *n __unused,
++				struct uk_netdev_tx_queue *queue)
++{
++	virtqueue_host_notify(queue->vq);
++}
++
+ static int virtio_net_rx_intr_enable(struct uk_netdev *n,
+ 				     struct uk_netdev_rx_queue *queue)
+ {
+@@ -1450,6 +1462,7 @@ static const struct uk_netdev_ops virtio_netdev_ops = {
+ 	.rxq_intr_enable = virtio_net_rx_intr_enable,
+ 	.rxq_intr_disable = virtio_net_rx_intr_disable,
+ 	.rxq_pending = virtio_net_rxq_pending,
++	.txq_kick = virtio_net_txq_kick,
+ 	.info_get = virtio_net_info_get,
+ 	.promiscuous_get = virtio_net_promisc_get,
+ 	.hwaddr_get = virtio_net_mac_get,
+diff --git a/lib/uknetdev/include/uk/netbuf.h b/lib/uknetdev/include/uk/netbuf.h
+index fe08aa6..cf9a160 100644
+--- a/lib/uknetdev/include/uk/netbuf.h
++++ b/lib/uknetdev/include/uk/netbuf.h
+@@ -132,6 +132,12 @@ typedef void (*uk_netbuf_dtor_t)(struct uk_netbuf *);
+ #define UK_NETBUF_F_GSO_TCPV4_BIT    2
+ #define UK_NETBUF_F_GSO_TCPV4        (1 << UK_NETBUF_F_GSO_TCPV4_BIT)
+ 
++/* fasthttp: more packets follow, the driver may skip notifying the device.
++ * The sender must call the driver's txq_kick() before it goes to sleep.
++ */
++#define UK_NETBUF_F_XMIT_MORE_BIT    3
++#define UK_NETBUF_F_XMIT_MORE        (1 << UK_NETBUF_F_XMIT_MORE_BIT)
++
+ struct uk_netbuf {
+ 	struct uk_netbuf *next;
+ 	struct uk_netbuf *prev;
+diff --git a/lib/uknetdev/include/uk/netdev_core.h b/lib/uknetdev/include/uk/netdev_core.h
+index 1e5e680..8f0bd7f 100644
+--- a/lib/uknetdev/include/uk/netdev_core.h
++++ b/lib/uknetdev/include/uk/netdev_core.h
+@@ -368,6 +368,11 @@ typedef int (*uk_netdev_mtu_set_t)(struct uk_netdev *dev, uint16_t mtu);
+ typedef unsigned int (*uk_netdev_rxq_pending_t)(struct uk_netdev *dev,
+ 					   struct uk_netdev_rx_queue *queue);
+ 
++/** Driver callback type to notify the device about packets that were queued
++ *  with UK_NETBUF_F_XMIT_MORE (fasthttp, optional) */
++typedef void (*uk_netdev_txq_kick_t)(struct uk_netdev *dev,
++				     struct uk_netdev_tx_queue *queue);
++
+ /** Driver callback type to enable interrupts of a RX queue */
+ typedef int (*uk_netdev_rxq_intr_enable_t)(struct uk_netdev *dev,
+ 					   struct uk_netdev_rx_queue *queue);
+@@ -407,6 +412,7 @@ struct uk_netdev_ops {
+ 	uk_netdev_rxq_intr_enable_t     rxq_intr_enable;  /* optional */
+ 	uk_netdev_rxq_intr_disable_t    rxq_intr_disable; /* optional */
+ 	uk_netdev_rxq_pending_t         rxq_pending;      /* optional */
++	uk_netdev_txq_kick_t            txq_kick;         /* optional */
+ 
+ 	/** Set/Get hardware address. */
+ 	uk_netdev_hwaddr_get_t          hwaddr_get;       /* recommended */

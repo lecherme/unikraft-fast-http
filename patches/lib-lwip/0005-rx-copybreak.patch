@@ -1,0 +1,68 @@
+diff --git a/uknetdev.c b/uknetdev.c
+index 2a76f2e..64d9c7b 100644
+--- a/uknetdev.c
++++ b/uknetdev.c
+@@ -73,6 +73,10 @@
+ 
+ #define UKNETDEV_BPS 1000000000u
+ #define UKNETDEV_BUFLEN 2048
++/* fasthttp: 不超过这个长度的收包拷到按实际大小分配的 pbuf 里，立刻释放 2 KB 的收包缓冲
++ * （它在分配器里占一整页）。否则一个 100 字节的请求在被应用读走之前一直占 4 KB，
++ * 6 万条活跃连接各挂一个请求就是约 240 MB。Linux virtio-net 对小包也是拷贝（copybreak）。 */
++#define UKNETDEV_RX_COPYBREAK 1024
+ 
+ #define UKNETDEV_NETIF_NAME0 'e'
+ #define UKNETDEV_NETIF_NAME1 'n'
+@@ -256,17 +260,29 @@ static void uknetdev_input(struct uk_netdev *dev,
+ 			     nb->len));
+ 
+ 		/* Send packet to lwip */
+-		p = lwip_netbuf_to_pbuf(nb);
+-		p->payload = nb->data;
+-		p->tot_len = p->len = nb->len;
+-		/* Also chain further netbuf segments */
+-		nbi = nb->next;
+-		while (nbi) {
+-			pi = lwip_netbuf_to_pbuf(nbi);
+-			pi->payload = nbi->data;
+-			pi->tot_len = pi->len = nbi->len;
+-			pbuf_cat(p, pi);
+-			nbi = nbi->next;
++		p = NULL;
++		if (nb->len <= UKNETDEV_RX_COPYBREAK && !nb->next) {
++			/* fasthttp: copybreak，见 UKNETDEV_RX_COPYBREAK */
++			p = pbuf_alloc(PBUF_RAW, nb->len, PBUF_RAM);
++			if (likely(p)) {
++				memcpy(p->payload, nb->data, nb->len);
++				uk_netbuf_free_single(nb);
++				nb = NULL;
++			}
++		}
++		if (!p) {
++			p = lwip_netbuf_to_pbuf(nb);
++			p->payload = nb->data;
++			p->tot_len = p->len = nb->len;
++			/* Also chain further netbuf segments */
++			nbi = nb->next;
++			while (nbi) {
++				pi = lwip_netbuf_to_pbuf(nbi);
++				pi->payload = nbi->data;
++				pi->tot_len = pi->len = nbi->len;
++				pbuf_cat(p, pi);
++				nbi = nbi->next;
++			}
+ 		}
+ 		err = nf->input(p, nf);
+ 		if (unlikely(err != ERR_OK)) {
+@@ -294,7 +310,10 @@ static void uknetdev_input(struct uk_netdev *dev,
+ 			 */
+ 			uk_pr_err("%c%c%u: Failed to forward packet to lwIP: %d\n",
+ 				  nf->name[0], nf->name[1], nf->num, err);
+-			uk_netbuf_free_single(nb);
++			if (nb)
++				uk_netbuf_free_single(nb);
++			else
++				pbuf_free(p);   /* fasthttp: 拷贝出来的 pbuf */
+ 		}
+ 	} while (uk_netdev_status_more(ret));
+ }

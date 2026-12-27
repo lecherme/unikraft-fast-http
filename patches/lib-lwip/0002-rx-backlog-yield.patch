@@ -1,0 +1,64 @@
+diff --git a/sockets.c b/sockets.c
+index 00987d3..2f59ad7 100644
+--- a/sockets.c
++++ b/sockets.c
+@@ -38,6 +38,7 @@
+ #include <uk/print.h>
+ #include <uk/essentials.h>
+ #include <uk/socket_driver.h>
++#include <uk/sched.h>
+ 
+ #include <lwip/sockets.h>
+ #include <sys/socket.h>
+@@ -319,16 +320,31 @@ lwip_posix_socket_read(posix_sock *file, const struct iovec *iov,
+ 	return LWIP_ERR(lwip_readv, lwip_fd, iov, iovcnt);
+ }
+ 
++#define LWIP_RX_BACKLOG_YIELD 512
++unsigned int uknetdev_rx_backlog(void);
++
+ static ssize_t
+ lwip_posix_socket_write(posix_sock *file, const struct iovec *iov,
+ 			size_t iovcnt)
+ {
+ 	int lwip_fd;
+ 
++	ssize_t ret;
++
+ 	lwip_fd = _lwip_getfd(file);
+ 	UK_ASSERT(lwip_fd >= 0);
+ 
+-	return LWIP_ERR(lwip_writev, lwip_fd, iov, iovcnt);
++	ret = LWIP_ERR(lwip_writev, lwip_fd, iov, iovcnt);
++	/* fasthttp: the scheduler is cooperative and received packets are
++	 * processed by the netdev dispatcher thread, which only runs when the
++	 * application blocks. A busy application never blocks, so the device
++	 * RX ring fills up and packets get dropped. Yield once the backlog
++	 * reaches LWIP_RX_BACKLOG_YIELD packets: RX still runs in big batches,
++	 * but before the ring overflows.
++	 */
++	if (uknetdev_rx_backlog() >= LWIP_RX_BACKLOG_YIELD)
++		uk_sched_yield();
++	return ret;
+ }
+ 
+ static int
+diff --git a/uknetdev.c b/uknetdev.c
+index 8868443..2a76f2e 100644
+--- a/uknetdev.c
++++ b/uknetdev.c
+@@ -130,6 +130,14 @@ static uint16_t netif_alloc_rxpkts(void *argp, struct uk_netbuf *nb[],
+ 	return i;
+ }
+ 
++/* fasthttp: RX backlog of the default interface (see sockets.c) */
++unsigned int uknetdev_rx_backlog(void)
++{
++	if (unlikely(!netif_default))
++		return 0;
++	return uk_netdev_rxq_pending(netif_to_uknetdev(netif_default), 0);
++}
++
+ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
+ {
+ 	struct uk_netdev *dev;

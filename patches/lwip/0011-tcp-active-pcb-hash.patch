@@ -1,0 +1,155 @@
+diff --git a/src/core/tcp.c b/src/core/tcp.c
+index 371db2b..d360cc0 100644
+--- a/src/core/tcp.c
++++ b/src/core/tcp.c
+@@ -184,6 +184,58 @@ struct tcp_pcb **const tcp_pcb_lists[] = {&tcp_listen_pcbs.pcbs, &tcp_bound_pcbs
+ 
+ u8_t tcp_active_pcbs_changed;
+ 
++/* fasthttp: 活跃连接哈希表（链地址法）。桶数 2^16，静态占用 512 KB */
++#define TCP_ACTIVE_HASH_BITS 16
++#define TCP_ACTIVE_HASH_SIZE (1u << TCP_ACTIVE_HASH_BITS)
++static struct tcp_pcb *tcp_active_hash[TCP_ACTIVE_HASH_SIZE];
++
++static u32_t
++tcp_active_hash_idx(const ip_addr_t *local_ip, u16_t local_port,
++                    const ip_addr_t *remote_ip, u16_t remote_port)
++{
++  u32_t h = ip4_addr_get_u32(ip_2_ip4(remote_ip)) ^ ip4_addr_get_u32(ip_2_ip4(local_ip));
++  h ^= ((u32_t)remote_port << 16) | local_port;
++  h *= 0x9E3779B1u;                       /* Fibonacci 哈希，取高位 */
++  return h >> (32 - TCP_ACTIVE_HASH_BITS);
++}
++
++void
++tcp_active_hash_add(struct tcp_pcb *pcb)
++{
++  u32_t i = tcp_active_hash_idx(&pcb->local_ip, pcb->local_port, &pcb->remote_ip, pcb->remote_port);
++  pcb->hnext = tcp_active_hash[i];
++  tcp_active_hash[i] = pcb;
++}
++
++void
++tcp_active_hash_del(struct tcp_pcb *pcb)
++{
++  struct tcp_pcb **pp = &tcp_active_hash[tcp_active_hash_idx(&pcb->local_ip, pcb->local_port,
++                                                              &pcb->remote_ip, pcb->remote_port)];
++  for (; *pp != NULL; pp = &(*pp)->hnext) {
++    if (*pp == pcb) {
++      *pp = pcb->hnext;
++      break;
++    }
++  }
++  pcb->hnext = NULL;
++}
++
++struct tcp_pcb *
++tcp_active_hash_lookup(const ip_addr_t *local_ip, u16_t local_port,
++                       const ip_addr_t *remote_ip, u16_t remote_port, u8_t netif_idx)
++{
++  struct tcp_pcb *pcb = tcp_active_hash[tcp_active_hash_idx(local_ip, local_port, remote_ip, remote_port)];
++  for (; pcb != NULL; pcb = pcb->hnext) {
++    if (pcb->remote_port == remote_port && pcb->local_port == local_port &&
++        ip_addr_cmp(&pcb->remote_ip, remote_ip) && ip_addr_cmp(&pcb->local_ip, local_ip) &&
++        (pcb->netif_idx == NETIF_NO_INDEX || pcb->netif_idx == netif_idx)) {
++      return pcb;
++    }
++  }
++  return NULL;
++}
++
+ /** Timer counter to handle calling slow-timer from tcp_tmr() */
+ static u8_t tcp_timer;
+ static u8_t tcp_timer_ctr;
+@@ -1385,6 +1437,7 @@ tcp_slowtmr_start:
+       void *err_arg;
+       enum tcp_state last_state;
+       tcp_pcb_purge(pcb);
++      tcp_active_hash_del(pcb);   /* fasthttp */
+       /* Remove PCB from tcp_active_pcbs list. */
+       if (prev != NULL) {
+         LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_active_pcbs", pcb != tcp_active_pcbs);
+@@ -2184,6 +2237,9 @@ tcp_pcb_remove(struct tcp_pcb **pcblist, struct tcp_pcb *pcb)
+   LWIP_ASSERT("tcp_pcb_remove: invalid pcblist", pcblist != NULL);
+ 
+   TCP_RMV(pcblist, pcb);
++  if (pcblist == &tcp_active_pcbs) {
++    tcp_active_hash_del(pcb);   /* fasthttp */
++  }
+ 
+   tcp_pcb_purge(pcb);
+ 
+diff --git a/src/core/tcp_in.c b/src/core/tcp_in.c
+index a113e1d..641f9b4 100644
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -245,8 +245,18 @@ tcp_input(struct pbuf *p, struct netif *inp)
+ 
+   /* Demultiplex an incoming segment. First, we check if it is destined
+      for an active connection. */
++  /* fasthttp: 原为遍历 tcp_active_pcbs（O(n)），改为四元组哈希查找（O(1)） */
++  pcb = tcp_active_hash_lookup(ip_current_dest_addr(), tcphdr->dest,
++                               ip_current_src_addr(), tcphdr->src,
++                               netif_get_index(ip_data.current_input_netif));
++  if (pcb != NULL) {
++    LWIP_ASSERT("tcp_input: active pcb->state != CLOSED", pcb->state != CLOSED);
++    LWIP_ASSERT("tcp_input: active pcb->state != TIME-WAIT", pcb->state != TIME_WAIT);
++    LWIP_ASSERT("tcp_input: active pcb->state != LISTEN", pcb->state != LISTEN);
++  }
+   prev = NULL;
+ 
++#if 0 /* fasthttp: 原线性查找，保留以便对照 */
+   for (pcb = tcp_active_pcbs; pcb != NULL; pcb = pcb->next) {
+     LWIP_ASSERT("tcp_input: active pcb->state != CLOSED", pcb->state != CLOSED);
+     LWIP_ASSERT("tcp_input: active pcb->state != TIME-WAIT", pcb->state != TIME_WAIT);
+@@ -279,6 +289,7 @@ tcp_input(struct pbuf *p, struct netif *inp)
+     }
+     prev = pcb;
+   }
++#endif
+ 
+   if (pcb == NULL) {
+     /* If it did not go to an active connection, we check the connections
+diff --git a/src/include/lwip/priv/tcp_priv.h b/src/include/lwip/priv/tcp_priv.h
+index 72f9126..30a376b 100644
+--- a/src/include/lwip/priv/tcp_priv.h
++++ b/src/include/lwip/priv/tcp_priv.h
+@@ -417,15 +417,24 @@ extern struct tcp_pcb ** const tcp_pcb_lists[NUM_TCP_PCB_LISTS];
+ 
+ #endif /* LWIP_DEBUG */
+ 
++/* fasthttp: 活跃连接按四元组哈希，取代 tcp_input() 里对 tcp_active_pcbs 的线性查找 */
++void tcp_active_hash_add(struct tcp_pcb *pcb);
++void tcp_active_hash_del(struct tcp_pcb *pcb);
++struct tcp_pcb *tcp_active_hash_lookup(const ip_addr_t *local_ip, u16_t local_port,
++                                       const ip_addr_t *remote_ip, u16_t remote_port,
++                                       u8_t netif_idx);
++
+ #define TCP_REG_ACTIVE(npcb)                       \
+   do {                                             \
+     TCP_REG(&tcp_active_pcbs, npcb);               \
++    tcp_active_hash_add(npcb);                     \
+     tcp_active_pcbs_changed = 1;                   \
+   } while (0)
+ 
+ #define TCP_RMV_ACTIVE(npcb)                       \
+   do {                                             \
+     TCP_RMV(&tcp_active_pcbs, npcb);               \
++    tcp_active_hash_del(npcb);                     \
+     tcp_active_pcbs_changed = 1;                   \
+   } while (0)
+ 
+diff --git a/src/include/lwip/tcp.h b/src/include/lwip/tcp.h
+index daf7599..d575d53 100644
+--- a/src/include/lwip/tcp.h
++++ b/src/include/lwip/tcp.h
+@@ -248,6 +248,9 @@ struct tcp_pcb {
+   /* ports are in host byte order */
+   u16_t remote_port;
+ 
++  /* fasthttp: 活跃连接哈希表的桶内链表 */
++  struct tcp_pcb *hnext;
++
+   tcpflags_t flags;
+ #define TF_ACK_DELAY   0x01U   /* Delayed ACK. */
+ #define TF_ACK_NOW     0x02U   /* Immediate ACK. */

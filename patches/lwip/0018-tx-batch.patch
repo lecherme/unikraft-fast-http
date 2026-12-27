@@ -1,0 +1,18 @@
+--- a/src/api/tcpip.c
++++ b/src/api/tcpip.c
+@@ -171,9 +171,15 @@
+ #if !LWIP_TCPIP_CORE_LOCKING_INPUT
+     case TCPIP_MSG_INPKT:
+       LWIP_DEBUGF(TCPIP_DEBUG, ("tcpip_thread: PACKET %p\n", (void *)msg));
++#ifdef ZL_TX_BATCH
++      zl_tx_more = 1; /* fasthttp: flushed in sys_arch_mbox_fetch() */
++#endif
+       if (msg->msg.inp.input_fn(msg->msg.inp.p, msg->msg.inp.netif) != ERR_OK) {
+         pbuf_free(msg->msg.inp.p);
+       }
++#ifdef ZL_TX_BATCH
++      zl_tx_more = 0;
++#endif
+       memp_free(MEMP_TCPIP_MSG_INPKT, msg);
+       break;
+ #endif /* !LWIP_TCPIP_CORE_LOCKING_INPUT */

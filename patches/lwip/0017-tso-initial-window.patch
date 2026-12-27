@@ -1,0 +1,79 @@
+--- a/src/core/tcp_out.c
++++ b/src/core/tcp_out.c
+@@ -416,6 +416,15 @@
+   /* don't allocate segments bigger than half the maximum window we ever received */
+   mss_local = LWIP_MIN(pcb->mss, TCPWND_MIN16(pcb->snd_wnd_max / 2));
+   mss_local = mss_local ? mss_local : pcb->mss;
++#ifdef ZL_TSO_SEGS
++  /* fasthttp: payload in the static region goes out as one TSO segment,
++   * the host (or NIC) cuts it into MSS-sized packets if needed */
++  if (zl_tso && !(apiflags & TCP_WRITE_FLAG_COPY) && pcb->mss == TCP_MSS &&
++      zl_is_rom(arg, len)) {
++    u16_t m = LWIP_MIN(ZL_TSO_SEGS * TCP_MSS, TCPWND_MIN16(pcb->snd_wnd_max / 2));
++    mss_local = LWIP_MAX(mss_local, m); /* small windows keep small segments */
++  }
++#endif
+ 
+   LWIP_ASSERT_CORE_LOCKED();
+ 
+@@ -1302,6 +1311,23 @@
+     ip_addr_copy(pcb->local_ip, *local_ip);
+   }
+ 
++#ifdef ZL_TSO_SEGS
++  /* fasthttp: a TSO segment may exceed cwnd after a loss; with nothing in
++   * flight always allow one, otherwise the connection would stall */
++  if (pcb->unacked == NULL && seg->len > wnd && seg->len <= pcb->snd_wnd) {
++    wnd = lwip_ntohl(seg->tcphdr->seqno) - pcb->lastack + seg->len;
++  }
++  /* The window (peer's or cwnd after a loss) may have shrunk since the segment
++   * was built: cut off one MSS right away. Without this a lost TSO segment
++   * could never be retransmitted once cwnd dropped to one MSS */
++  if (seg->len > pcb->mss) {
++    u32_t inflight = lwip_ntohl(seg->tcphdr->seqno) - pcb->lastack;
++    if (inflight + seg->len > wnd && inflight + pcb->mss <= wnd &&
++        tcp_split_unsent_seg(pcb, pcb->mss) == ERR_OK) {
++      seg = pcb->unsent;
++    }
++  }
++#endif
+   /* Handle the current segment not fitting within the window */
+   if (lwip_ntohl(seg->tcphdr->seqno) - pcb->lastack + seg->len > wnd) {
+     /* We need to start the persistent timer when the next unsent segment does not fit
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -66,7 +66,7 @@
+ #endif
+ 
+ /** Initial CWND calculation as defined RFC 2581 */
+-#define LWIP_TCP_CALC_INITIAL_CWND(mss) ((tcpwnd_size_t)LWIP_MIN((4U * (mss)), LWIP_MAX((2U * (mss)), 4380U)))
++#define LWIP_TCP_CALC_INITIAL_CWND(mss) ((tcpwnd_size_t)(10U * (mss))) /* fasthttp: RFC 6928, same as Linux */
+ 
+ /* These variables are global to all functions involved in the input
+    processing of TCP segments. They are set by the tcp_input()
+--- a/src/core/ipv4/ip4.c
++++ b/src/core/ipv4/ip4.c
+@@ -998,7 +998,11 @@
+ #endif /* ENABLE_LOOPBACK */
+ #if IP_FRAG
+   /* don't fragment if interface has mtu set to 0 [loopif] */
+-  if (netif->mtu && (p->tot_len > netif->mtu)) {
++  if (netif->mtu && (p->tot_len > netif->mtu)
++#ifdef ZL_TSO_SEGS
++      && !(zl_tso && IPH_PROTO((struct ip_hdr *)p->payload) == IP_PROTO_TCP) /* TSO */
++#endif
++     ) {
+     return ip4_frag(p, netif, dest);
+   }
+ #endif /* IP_FRAG */
+--- a/src/core/tcp.c
++++ b/src/core/tcp.c
+@@ -1304,7 +1304,7 @@
+               }
+               /* snd_wnd not fully closed, split unsent head and fill window */
+             } else {
+-              if (tcp_split_unsent_seg(pcb, (u16_t)pcb->snd_wnd) == ERR_OK) {
++              if (tcp_split_unsent_seg(pcb, LWIP_MIN((u16_t)pcb->snd_wnd, pcb->mss)) == ERR_OK) {
+                 if (tcp_output(pcb) == ERR_OK) {
+                   /* sending will cancel persist timer, else retry with current slot */
+                   next_slot = 0;

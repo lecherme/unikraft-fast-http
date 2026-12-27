@@ -1,0 +1,77 @@
+diff --git a/lib/uksglist/sglist.c b/lib/uksglist/sglist.c
+index ff14a3f..2543da1 100644
+--- a/lib/uksglist/sglist.c
++++ b/lib/uksglist/sglist.c
+@@ -53,6 +53,36 @@
+ #define page_off(x)    ((unsigned long)(x) & (__PAGE_SIZE - 1))
+ #define trunc_page(x)    ((unsigned long)(x) & (__PAGE_MASK))
+ 
++#ifdef CONFIG_LIBUKVMEM
++/* fasthttp: 一次页表查找完成“确认已映射 + 取物理地址”；
++ * 只有页未映射时才走 uk_vma_advise（线性查 VMA + 映射），之后再取物理地址。
++ */
++static __paddr_t sglist_v2p_ensure(__vaddr_t vaddr, int *err)
++{
++	struct uk_pagetable *pt = uk_paging_pt_get_active();
++	unsigned int level = UK_PAGING_PAGE_LEVEL;
++	__pte_t pte;
++
++	*err = 0;
++	if (unlikely(uk_paging_pt_walk(pt, UK_PAGING_PAGE_ALIGN_DOWN(vaddr),
++				       &level, __NULL, &pte) ||
++		     !UK_PAGING_PT_Lx_PTE_PRESENT(pte, level) ||
++		     !UK_PAGING_PAGE_Lx_IS(pte, level))) {
++		*err = uk_vma_advise(uk_vas_get_active(),
++				     UK_PAGING_PAGE_ALIGN_DOWN(vaddr), __PAGE_SIZE,
++				     UK_VMA_ADV_WILLNEED, UK_VMA_FLAG_UNINITIALIZED);
++		if (unlikely(*err))
++			return 0;
++		return uk_paging_virt_to_phys(vaddr);
++	}
++	return UK_PAGING_PT_Lx_PTE_PADDR(pte, level) +
++	       (vaddr - UK_PAGING_PAGE_Lx_ALIGN_DOWN(vaddr, level));
++}
++#define SGLIST_V2P(va, errp) sglist_v2p_ensure(va, errp)
++#else /* !CONFIG_LIBUKVMEM */
++#define SGLIST_V2P(va, errp) (*(errp) = 0, uk_paging_virt_to_phys(va))
++#endif /* !CONFIG_LIBUKVMEM */
++
+ static inline int _sglist_append_range(struct uk_sglist *sg,
+ 			struct uk_sglist_seg **ssp, __paddr_t paddr,
+ 			size_t len);
+@@ -105,19 +135,13 @@ static inline int _sglist_append_buf(struct uk_sglist *sg, void *buf,
+ 	vaddr = (__vaddr_t)buf;
+ 	offset = page_off(vaddr);
+ 
+-#ifdef CONFIG_LIBUKVMEM
+-	/* Ensure the buffer is backed by physical memory */
+-	error = uk_vma_advise(uk_vas_get_active(),
+-			      UK_PAGING_PAGE_ALIGN_DOWN(vaddr),
+-			      UK_PAGING_PAGE_ALIGN_UP(len + offset),
+-			      UK_VMA_ADV_WILLNEED,
+-			      UK_VMA_FLAG_UNINITIALIZED);
++	/* Do the first page. It may have an offset.
++	 * fasthttp: 原先对整段先 uk_vma_advise（每个发包 buffer 都要线性查 VMA），
++	 * 再逐页 virt_to_phys；现在每页一次页表查找，缺页时才 advise。
++	 */
++	paddr = SGLIST_V2P(vaddr, &error);
+ 	if (unlikely(error))
+ 		return error;
+-#endif /* CONFIG_LIBUKVMEM */
+-
+-	/* Do the first page. It may have an offset. */
+-	paddr = uk_paging_virt_to_phys(vaddr);
+ 	seglen = MIN(len, __PAGE_SIZE - offset);
+ 	if (sg->sg_nseg == 0) {
+ 		ss = sg->sg_segs;
+@@ -137,7 +161,9 @@ static inline int _sglist_append_buf(struct uk_sglist *sg, void *buf,
+ 
+ 	while (len > 0) {
+ 		seglen = MIN(len, __PAGE_SIZE);
+-		paddr = uk_paging_virt_to_phys(vaddr);
++		paddr = SGLIST_V2P(vaddr, &error);
++		if (unlikely(error))
++			return error;
+ 		error = _sglist_append_range(sg, &ss, paddr, seglen);
+ 		if (error)
+ 			return error;

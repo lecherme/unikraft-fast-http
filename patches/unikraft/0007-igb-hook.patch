@@ -1,0 +1,26 @@
+diff --git a/drivers/Config.uk b/drivers/Config.uk
+index 66d393e..7856d41 100644
+--- a/drivers/Config.uk
++++ b/drivers/Config.uk
+@@ -26,6 +26,10 @@ menu "Virtio"
+ source "$(shell,$(UK_BASE)/support/build/config-submenu.sh -q -o '$(KCONFIG_DIR)/drivers-virtio.uk' -r '$(KCONFIG_DRIV_BASE)/virtio' -l '$(KCONFIG_DRIV_BASE)/virtio' -e '$(KCONFIG_EXCLUDEDIRS)')"
+ endmenu
+ 
++menu "Intel igb"
++source "$(KCONFIG_DRIV_BASE)/igb/Config.uk"
++endmenu
++
+ menu "Xen"
+ source "$(shell,$(UK_BASE)/support/build/config-submenu.sh -q -o '$(KCONFIG_DIR)/drivers-xen.uk' -r '$(KCONFIG_DRIV_BASE)/xen' -l '$(KCONFIG_DRIV_BASE)/xen' -e '$(KCONFIG_EXCLUDEDIRS)')"
+ endmenu
+diff --git a/drivers/Makefile.uk b/drivers/Makefile.uk
+index 7c591fd..2a8f753 100644
+--- a/drivers/Makefile.uk
++++ b/drivers/Makefile.uk
+@@ -13,5 +13,6 @@ $(eval $(call import_lib,$(UK_DRIV_BASE)/input))
+ $(eval $(call import_lib,$(UK_DRIV_BASE)/ukrandom))
+ $(eval $(call import_lib,$(UK_DRIV_BASE)/ukrtc))
+ $(eval $(call import_lib,$(UK_DRIV_BASE)/virtio))
++$(eval $(call import_lib,$(UK_DRIV_BASE)/igb))
+ $(eval $(call import_lib,$(UK_DRIV_BASE)/xen))
+ $(eval $(call import_lib,$(UK_DRIV_BASE)/firmware))

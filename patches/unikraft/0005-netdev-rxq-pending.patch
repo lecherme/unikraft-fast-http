@@ -1,0 +1,114 @@
+diff --git a/drivers/virtio/include/virtio/virtqueue.h b/drivers/virtio/include/virtio/virtqueue.h
+index 4a7a2ca..f32e386 100644
+--- a/drivers/virtio/include/virtio/virtqueue.h
++++ b/drivers/virtio/include/virtio/virtqueue.h
+@@ -228,6 +228,11 @@ int virtqueue_is_full(struct virtqueue *vq);
+  */
+ int virtqueue_hasdata(struct virtqueue *vq);
+ 
++/**
++ * fasthttp: number of used descriptors not yet dequeued by the driver.
++ */
++__u16 virtqueue_used_pending(struct virtqueue *vq);
++
+ /*
+  * Destroy a virtual queue
+  * @param vq
+diff --git a/drivers/virtio/net/virtio_net.c b/drivers/virtio/net/virtio_net.c
+index 4dc6cd4..02177a0 100644
+--- a/drivers/virtio/net/virtio_net.c
++++ b/drivers/virtio/net/virtio_net.c
+@@ -1318,6 +1318,12 @@ static int virtio_netdev_configure(struct uk_netdev *n,
+ 	return rc;
+ }
+ 
++static unsigned int virtio_net_rxq_pending(struct uk_netdev *n __unused,
++					   struct uk_netdev_rx_queue *queue)
++{
++	return virtqueue_used_pending(queue->vq);
++}
++
+ static int virtio_net_rx_intr_enable(struct uk_netdev *n,
+ 				     struct uk_netdev_rx_queue *queue)
+ {
+@@ -1443,6 +1449,7 @@ static const struct uk_netdev_ops virtio_netdev_ops = {
+ 	.start = virtio_net_start,
+ 	.rxq_intr_enable = virtio_net_rx_intr_enable,
+ 	.rxq_intr_disable = virtio_net_rx_intr_disable,
++	.rxq_pending = virtio_net_rxq_pending,
+ 	.info_get = virtio_net_info_get,
+ 	.promiscuous_get = virtio_net_promisc_get,
+ 	.hwaddr_get = virtio_net_mac_get,
+diff --git a/drivers/virtio/ring/virtio_ring.c b/drivers/virtio/ring/virtio_ring.c
+index fa9db28..a2462bd 100644
+--- a/drivers/virtio/ring/virtio_ring.c
++++ b/drivers/virtio/ring/virtio_ring.c
+@@ -281,6 +281,17 @@ int virtqueue_hasdata(struct virtqueue *vq)
+ 	return (vring->last_used_desc_idx != vring->vring.used->idx);
+ }
+ 
++__u16 virtqueue_used_pending(struct virtqueue *vq)
++{
++	struct virtqueue_vring *vring;
++
++	UK_ASSERT(vq);
++
++	vring = to_virtqueue_vring(vq);
++	return (__u16)(*(volatile __u16 *)&vring->vring.used->idx -
++		       vring->last_used_desc_idx);
++}
++
+ __u64 virtqueue_feature_negotiate(__u64 feature_set)
+ {
+ 	__u64 feature = (1ULL << VIRTIO_TRANSPORT_F_START) - 1;
+diff --git a/lib/uknetdev/include/uk/netdev.h b/lib/uknetdev/include/uk/netdev.h
+index 03bfe4a..404c536 100644
+--- a/lib/uknetdev/include/uk/netdev.h
++++ b/lib/uknetdev/include/uk/netdev.h
+@@ -473,6 +473,22 @@ static inline int uk_netdev_rxq_intr_disable(struct uk_netdev *dev,
+  *        (e.g., out of memory).
+  *   - (<0): Negative value with error code from driver, no packet is returned.
+  */
++/**
++ * fasthttp: number of packets the device has received on a queue that the
++ * stack has not dequeued yet. Cheap enough to be polled from hot paths.
++ * Returns 0 if the driver does not support it.
++ */
++static inline unsigned int uk_netdev_rxq_pending(struct uk_netdev *dev,
++						 uint16_t queue_id)
++{
++	UK_ASSERT(dev && dev->ops);
++	UK_ASSERT(queue_id < CONFIG_LIBUKNETDEV_MAXNBQUEUES);
++	if (!dev->ops->rxq_pending || !dev->_rx_queue[queue_id] ||
++	    PTRISERR(dev->_rx_queue[queue_id]))
++		return 0;
++	return dev->ops->rxq_pending(dev, dev->_rx_queue[queue_id]);
++}
++
+ static inline int uk_netdev_rx_one(struct uk_netdev *dev, uint16_t queue_id,
+ 				   struct uk_netbuf **pkt)
+ {
+diff --git a/lib/uknetdev/include/uk/netdev_core.h b/lib/uknetdev/include/uk/netdev_core.h
+index 3309d11..1e5e680 100644
+--- a/lib/uknetdev/include/uk/netdev_core.h
++++ b/lib/uknetdev/include/uk/netdev_core.h
+@@ -363,6 +363,11 @@ typedef uint16_t (*uk_netdev_mtu_get_t)(struct uk_netdev *dev);
+ /** Driver callback type to set the MTU */
+ typedef int (*uk_netdev_mtu_set_t)(struct uk_netdev *dev, uint16_t mtu);
+ 
++/** Driver callback type to get the number of received but not yet
++ *  dequeued packets of a RX queue (fasthttp, optional) */
++typedef unsigned int (*uk_netdev_rxq_pending_t)(struct uk_netdev *dev,
++					   struct uk_netdev_rx_queue *queue);
++
+ /** Driver callback type to enable interrupts of a RX queue */
+ typedef int (*uk_netdev_rxq_intr_enable_t)(struct uk_netdev *dev,
+ 					   struct uk_netdev_rx_queue *queue);
+@@ -401,6 +406,7 @@ struct uk_netdev_ops {
+ 	/** RX queue interrupts. */
+ 	uk_netdev_rxq_intr_enable_t     rxq_intr_enable;  /* optional */
+ 	uk_netdev_rxq_intr_disable_t    rxq_intr_disable; /* optional */
++	uk_netdev_rxq_pending_t         rxq_pending;      /* optional */
+ 
+ 	/** Set/Get hardware address. */
+ 	uk_netdev_hwaddr_get_t          hwaddr_get;       /* recommended */

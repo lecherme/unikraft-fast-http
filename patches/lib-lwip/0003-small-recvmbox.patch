@@ -1,0 +1,16 @@
+diff --git a/include/lwipopts.h b/include/lwipopts.h
+index e1be134..3494545 100644
+--- a/include/lwipopts.h
++++ b/include/lwipopts.h
+@@ -71,7 +71,10 @@ void sys_free(void *ptr);
+ #define TCPIP_THREAD_NAME "lwip"
+ #define TCPIP_MBOX_SIZE CONFIG_LWIP_STACKTHREAD_MBOX_SIZE
+ #define DEFAULT_UDP_RECVMBOX_SIZE ((CONFIG_LWIP_UDP_RECVMBOX_FACTOR) * (TCPIP_MBOX_SIZE))
+-#define DEFAULT_TCP_RECVMBOX_SIZE ((CONFIG_LWIP_TCP_RECVMBOX_FACTOR) * (TCPIP_MBOX_SIZE))
++/* fasthttp: 原为 2 * TCPIP_MBOX_SIZE = 512 项，每个 socket 的邮箱约 4.2 KB，
++ * 超过 slab 上限，按整页分配要 8 KB。64 项（约 600 B）走 slab 的 1008 B 档。
++ * 邮箱满时 lwIP 用 refused_data 反压，不丢数据。 */
++#define DEFAULT_TCP_RECVMBOX_SIZE 64
+ #define DEFAULT_ACCEPTMBOX_SIZE 4096 /* fasthttp: 原为 TCPIP_MBOX_SIZE(256)，与 nginx/Linux 的 backlog 4096 对齐 */
+ #endif /* CONFIG_LWIP_NOTHREADS */
+ 
